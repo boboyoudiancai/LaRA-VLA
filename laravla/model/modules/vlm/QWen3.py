@@ -434,8 +434,11 @@ class _QWen3_VL_Interface(nn.Module):
                 - 'loss': language model loss (if labels provided)
                 - 'logits': final logits [B, T, vocab_size]
                 - 'hidden_states': final hidden states [B, T, hidden_size]
+                - 'latent_embeds': embeddings written into <|thinking|> tokens
+                - 'latent_attention_mask': valid latent embedding mask
                 - 'num_reasoning_passes': number of iterative passes performed
         """
+        return_latent_embeds = bool(kwargs.pop("return_latent_embeds", False))
         B, T = input_ids.shape
         device = input_ids.device
         
@@ -523,6 +526,8 @@ class _QWen3_VL_Interface(nn.Module):
                 'loss': outputs.loss if labels is not None else None,
                 'logits': outputs.logits,
                 'hidden_states': outputs.hidden_states[-1],
+                'latent_embeds': outputs.hidden_states[-1].new_zeros((B, 0, outputs.hidden_states[-1].shape[-1])),
+                'latent_attention_mask': torch.zeros((B, 0), dtype=torch.bool, device=device),
                 'num_reasoning_passes': 0,
             }
         
@@ -537,6 +542,16 @@ class _QWen3_VL_Interface(nn.Module):
             (B, T, H), 
             dtype=inputs_embeds.dtype,
             device=device
+        )
+        latent_embeds = torch.zeros(
+            (B, max_n_latents, H),
+            dtype=inputs_embeds.dtype,
+            device=device,
+        )
+        latent_attention_mask = torch.zeros(
+            (B, max_n_latents),
+            dtype=torch.bool,
+            device=device,
         )
         
         # Iterative reasoning passes
@@ -624,7 +639,10 @@ class _QWen3_VL_Interface(nn.Module):
                 local_pos = token_idx - 1 - hidden_states_offset
                 
                 if 0 <= local_pos < hidden_states.shape[1]:
-                    tensor_list[batch_idx][token_idx] = hidden_states[batch_idx, local_pos, :]
+                    latent_embed = hidden_states[batch_idx, local_pos, :]
+                    tensor_list[batch_idx][token_idx] = latent_embed
+                    latent_embeds[batch_idx, pass_idx, :] = latent_embed
+                    latent_attention_mask[batch_idx, pass_idx] = True
                 else:
                     # This should not happen if thinking tokens are consecutive
                     logger.warning(
@@ -684,6 +702,8 @@ class _QWen3_VL_Interface(nn.Module):
             'loss': outputs.loss if labels is not None else None,
             'logits': outputs.logits,
             'hidden_states': full_hidden_states,  # Complete sequence with all reasoning passes
+            'latent_embeds': latent_embeds,
+            'latent_attention_mask': latent_attention_mask,
             'num_reasoning_passes': max_n_latents + 1,
         }
 
@@ -744,6 +764,7 @@ class _QWen3_VL_Interface(nn.Module):
         # Normal path: batch tokenization (no alignment needed)
         # Create messages: one message per sample
         messages = []
+        prompt_messages = []
         assert len(images) == len(instructions), "Images and instructions must have the same length"
 
 
@@ -751,6 +772,7 @@ class _QWen3_VL_Interface(nn.Module):
             content = [{"type": "image", "image": img} for img in imgs]
             content.append({"type": "text", "text": instruction})
             msg = [{"role": "user", "content": content}]
+            prompt_messages.append([{"role": "user", "content": content}])
 
             if solutions is not None:
                 solution = solutions[len(messages)]
@@ -773,6 +795,17 @@ class _QWen3_VL_Interface(nn.Module):
             action_token_min = _ACTION_TOKEN_MIN # how can we know this range? --> we has other way for this, but is slower see qwenhelix branch
             action_token_max = _ACTION_TOKEN_MAX # here only for fast_tokenizer, see laravla/model/modules/vlm/tools/add_qwen_special_tokens/README.md
             labels = batch_inputs['input_ids'].clone()
+            prompt_lengths = []
+            for prompt_msg in prompt_messages:
+                prompt_inputs = self.processor.apply_chat_template(
+                    prompt_msg,
+                    tokenize=True,
+                    padding=False,
+                    add_generation_prompt=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                )
+                prompt_lengths.append(int(prompt_inputs["attention_mask"].sum().item()))
             # For each sequence in the batch, find the first occurrence of an action token.
             for i in range(labels.size(0)):
                 seq = labels[i]
@@ -784,9 +817,8 @@ class _QWen3_VL_Interface(nn.Module):
                     # Mask out all tokens before the first action token.
                     seq[:first_action_index] = IGNORE_INDEX
                 else:
-                    # If no action token is found, mask the entire sequence.
-                    seq[:] = IGNORE_INDEX
-                    logger.warning(f"Action token not found in sample {i}. Please check if action tokens are added to tokenizer. See laravla/model/modules/vlm/tools/add_qwen_special_tokens/README.md.")
+                    prompt_len = min(prompt_lengths[i], seq.numel())
+                    seq[:prompt_len] = IGNORE_INDEX
             
             labels[labels == self.processor.tokenizer.pad_token_id] = -100 ## mask out pad tokens as well
             # Mask img_next tokens out of VLM loss

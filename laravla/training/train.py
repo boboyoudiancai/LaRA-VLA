@@ -40,9 +40,25 @@ from laravla.training.trainer_utils.trainer_tools import build_param_lr_groups
 from laravla.training.trainer_utils.cot_mode_utils import get_implicit_flags
 
 
-deepspeed_plugin = DeepSpeedPlugin()
-accelerator = Accelerator(deepspeed_plugin=deepspeed_plugin)
-accelerator.print(accelerator.state)
+accelerator = None
+
+
+def _gradient_accumulation_steps(cfg) -> int:
+    trainer_cfg = getattr(cfg, "trainer", None)
+    steps = getattr(trainer_cfg, "gradient_accumulation_steps", 1) if trainer_cfg is not None else 1
+    return max(1, int(steps or 1))
+
+
+def build_accelerator(cfg) -> Accelerator:
+    global accelerator
+    grad_acc_steps = _gradient_accumulation_steps(cfg)
+    deepspeed_plugin = DeepSpeedPlugin(gradient_accumulation_steps=grad_acc_steps)
+    accelerator = Accelerator(
+        deepspeed_plugin=deepspeed_plugin,
+        gradient_accumulation_steps=grad_acc_steps,
+    )
+    accelerator.print(accelerator.state)
+    return accelerator
 
 # Sane Defaults
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -230,10 +246,19 @@ class LaRA_VLA_Trainer(TrainerUtils):
         self.accelerator = accelerator
 
         # training status tracking
-        self.completed_steps = 0
+        self.completed_steps = self._get_start_step()
         self.total_batch_size = self._calculate_total_batch_size()
         self.min_save_step = getattr(self.config.trainer, "min_save_step", 0)
         self._img_next_ema_updates = 0
+
+    def _get_start_step(self):
+        """Optional absolute step offset for weight-only resume."""
+        trainer_cfg = self.config.trainer
+        if hasattr(trainer_cfg, "get"):
+            start_step = trainer_cfg.get("start_step", 0)
+        else:
+            start_step = getattr(trainer_cfg, "start_step", 0)
+        return int(start_step or 0)
 
     def prepare_training(self):
         rank = dist.get_rank() if dist.is_initialized() else 0
@@ -268,8 +293,38 @@ class LaRA_VLA_Trainer(TrainerUtils):
             # self.vlm_train_dataloader
         )
 
+        self._fast_forward_scheduler()
         self._init_wandb()
         self._init_checkpointing()
+
+    def _fast_forward_scheduler(self):
+        """Advance LR scheduler when resuming from model weights only."""
+        if self.completed_steps <= 0:
+            return
+        self.lr_scheduler.last_epoch = self.completed_steps
+        resumed_lrs = None
+        if hasattr(self.lr_scheduler, "lr_lambdas") and hasattr(self.lr_scheduler, "base_lrs"):
+            resumed_lrs = [
+                lr_lambda(self.completed_steps) * base_lr
+                for lr_lambda, base_lr in zip(self.lr_scheduler.lr_lambdas, self.lr_scheduler.base_lrs)
+            ]
+        elif hasattr(self.lr_scheduler, "_get_closed_form_lr"):
+            resumed_lrs = self.lr_scheduler._get_closed_form_lr()
+
+        if resumed_lrs is not None:
+            self.lr_scheduler._last_lr = resumed_lrs
+            optimizers = [self.optimizer, getattr(self.lr_scheduler, "optimizer", None)]
+            seen_optimizers = set()
+            for optimizer in optimizers:
+                if optimizer is None or id(optimizer) in seen_optimizers:
+                    continue
+                param_groups = getattr(optimizer, "param_groups", None)
+                if param_groups is None:
+                    continue
+                seen_optimizers.add(id(optimizer))
+                for param_group, lr in zip(param_groups, resumed_lrs):
+                    param_group["lr"] = lr
+        self.accelerator.print(f"Weight-only resume: start_step={self.completed_steps}")
 
     def _calculate_total_batch_size(self):
         """calculate global batch size"""
@@ -313,7 +368,7 @@ class LaRA_VLA_Trainer(TrainerUtils):
     def _save_checkpoint(self):
         """save current training state"""
 
-        if accelerator.is_main_process:
+        if self.accelerator.is_main_process:
 
             checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
             # save model state
@@ -327,7 +382,7 @@ class LaRA_VLA_Trainer(TrainerUtils):
             with open(os.path.join(self.config.output_dir, "summary.jsonl"), "a") as f:
                 f.write(json.dumps(summary_data) + "\n")
             self.accelerator.print(f"✅ Checkpoint saved at {checkpoint_path}")
-        accelerator.wait_for_everyone()
+        self.accelerator.wait_for_everyone()
 
     def _log_metrics(self, metrics):
         """record training metrics"""
@@ -373,7 +428,9 @@ class LaRA_VLA_Trainer(TrainerUtils):
 
         # create progress bar
         progress_bar = tqdm(
-            range(self.config.trainer.max_train_steps), disable=not self.accelerator.is_local_main_process
+            range(self.config.trainer.max_train_steps),
+            initial=self.completed_steps,
+            disable=not self.accelerator.is_local_main_process,
         )
 
         # main training loop
@@ -484,8 +541,6 @@ class LaRA_VLA_Trainer(TrainerUtils):
     def _train_step(self, batch_vla, batch_vlm=None):
         """execute single training step"""
         with self.accelerator.accumulate(self.model):
-            self.optimizer.zero_grad()
-
             # VLA task forward propagation
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 output_dict = self.model.forward(batch_vla)
@@ -501,15 +556,16 @@ class LaRA_VLA_Trainer(TrainerUtils):
             self.accelerator.backward(total_loss)
 
             # gradient clipping
-            if self.config.trainer.gradient_clipping is not None:
+            if self.accelerator.sync_gradients and self.config.trainer.gradient_clipping is not None:
                 self.accelerator.clip_grad_norm_(self.model.parameters(), self.config.trainer.gradient_clipping)
 
             # optimizer step
             self.optimizer.step()
-            self.lr_scheduler.step()
 
-            # EMA update for img_next target vision encoder (if enabled)
             if self.accelerator.sync_gradients:
+                self.lr_scheduler.step()
+
+                # EMA update for img_next target vision encoder (if enabled)
                 self._img_next_ema_updates += 1
                 if self._img_next_ema_updates % 2 == 0:
                     try:
@@ -522,6 +578,8 @@ class LaRA_VLA_Trainer(TrainerUtils):
                             qwen_iface.update_img_next_ema()
                     except Exception as e:
                         logger.warning(f"[img_next_ema] update skipped due to error: {e}")
+
+            self.optimizer.zero_grad()
 
         # Build metrics dictionary
         metrics = {}
@@ -558,6 +616,7 @@ class LaRA_VLA_Trainer(TrainerUtils):
 
 def main(cfg) -> None:
     logger.info("ECoT VLA Training :: Warming Up")
+    accelerator = build_accelerator(cfg)
 
     mode_flags = get_implicit_flags()
 

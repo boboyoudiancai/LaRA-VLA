@@ -258,11 +258,13 @@ class LeRobotSingleDataset(Dataset):
         enable_reasoning = bool(reasoning_cfg.get("enable", False)) if isinstance(reasoning_cfg, dict) else False
         self.bridge_reasoning_formatter = None
         self.bridge_reasoning_stage = 0
+        self.bridge_reasoning_as_solution = False
         self.include_action_tokens = False
         if enable_reasoning:
             from laravla.dataloader.gr00t_lerobot.bridge_reasoning_formatter import BridgeReasoningFormatter
 
             stage = int(reasoning_cfg.get("stage", 0)) if isinstance(reasoning_cfg, dict) else 0
+            as_solution = bool(reasoning_cfg.get("as_solution", False)) if isinstance(reasoning_cfg, dict) else False
             include_bbox = bool(reasoning_cfg.get("include_bbox", True)) if isinstance(reasoning_cfg, dict) else True
             include_actions = bool(reasoning_cfg.get("include_action_tokens", True)) if isinstance(reasoning_cfg, dict) else True
             include_img_next = bool(reasoning_cfg.get("include_img_next", True)) if isinstance(reasoning_cfg, dict) else True
@@ -290,6 +292,7 @@ class LeRobotSingleDataset(Dataset):
                             normalized_tags.append(tag_str.strip())
                     component_order = normalized_tags
             self.bridge_reasoning_stage = stage
+            self.bridge_reasoning_as_solution = as_solution
             self.bridge_reasoning_formatter = BridgeReasoningFormatter(
                 stage=stage,
                 include_bbox=include_bbox,
@@ -566,7 +569,7 @@ class LeRobotSingleDataset(Dataset):
                     )
                 else:
                     return cached_data["steps"]
-        except (FileNotFoundError, pickle.PickleError, KeyError) as e:
+        except (FileNotFoundError, EOFError, pickle.PickleError, KeyError) as e:
             print(f"Failed to load cached steps: {e}")
             print("Computing steps from scratch...")
 
@@ -588,9 +591,12 @@ class LeRobotSingleDataset(Dataset):
             should_write = (self.steps_cache_override is None) or self.write_steps_cache_override
             if should_write:
                 steps_path.parent.mkdir(parents=True, exist_ok=True)
-
-                with open(steps_path, "wb") as f:
+                tmp_steps_path = steps_path.with_name(
+                    f".{steps_path.name}.{os.getpid()}.tmp"
+                )
+                with open(tmp_steps_path, "wb") as f:
                     pickle.dump(cache_data, f, protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(tmp_steps_path, steps_path)
                 print(f"Cached steps saved to {steps_path}")
             else:
                 print("Steps cache override in use; skipping caching.")
@@ -1158,12 +1164,18 @@ class LeRobotSingleDataset(Dataset):
             sample["bbox2_confidence"] = 0.0
 
         if self.bridge_reasoning_formatter is not None:
+            original_language = sample["language"]
             formatted = self.bridge_reasoning_formatter.format(
-                instruction=sample["language"],
+                instruction=original_language,
                 sample=sample,
             )
-            sample["language"] = formatted
-            sample["lang"] = formatted
+            if self.bridge_reasoning_as_solution:
+                sample["cot_solution"] = formatted
+                sample["language"] = original_language
+                sample["lang"] = original_language
+            else:
+                sample["language"] = formatted
+                sample["lang"] = formatted
 
         return sample
 

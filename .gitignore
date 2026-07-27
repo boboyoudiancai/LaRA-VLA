@@ -172,6 +172,7 @@ dmypy.json
 # Caches and Datasets
 cache/
 data/
+wandb/
 playground/Models
 =4.43.2
 
@@ -181,6 +182,13 @@ playground/BuildData
 playground/Checkpoints
 playground/Pretrained_models
 playground/Datasets
+
+# Large model artifacts
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
 
 eval/SimplerEnv
 
